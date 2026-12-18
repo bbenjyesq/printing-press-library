@@ -35,14 +35,6 @@ const (
 type lexisSession struct {
 	cookie string
 	http   *http.Client
-	base   string // empty means lexisBase; tests point this at a fake server
-}
-
-func (s *lexisSession) baseURL() string {
-	if s.base != "" {
-		return s.base
-	}
-	return lexisBase
 }
 
 func newLexisSession(flags *rootFlags) (*lexisSession, error) {
@@ -67,7 +59,7 @@ func newLexisSession(flags *rootFlags) (*lexisSession, error) {
 }
 
 func (s *lexisSession) do(ctx context.Context, method, path string, q url.Values, body []byte, ctype string) ([]byte, *http.Response, error) {
-	u := s.baseURL() + path
+	u := lexisBase + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
@@ -96,11 +88,7 @@ func (s *lexisSession) do(ctx context.Context, method, path string, q url.Values
 	if err != nil {
 		return nil, resp, err
 	}
-	wantHost := lexisDomain
-	if bu, perr := url.Parse(s.baseURL()); perr == nil {
-		wantHost = bu.Host
-	}
-	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != wantHost {
+	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != lexisDomain {
 		return nil, resp, authErr(fmt.Errorf("%s", lexisSessionMsg))
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -410,7 +398,48 @@ func (s *lexisSession) deliver(ctx context.Context, a *authority, o deliverOpts)
 	if json.Unmarshal(resp, &job) != nil || job.JobID == "" {
 		return "", fmt.Errorf("Lexis+ did not return a delivery job id: %s", snippet(resp))
 	}
-	jb, err := s.waitForDelivery(ctx, job.JobID, 1200*time.Millisecond)
+	for i := 0; ; i++ {
+		if i > 60 {
+			return "", fmt.Errorf("delivery job %s did not finish in time", job.JobID)
+		}
+		st, _, err := s.do(ctx, "GET", "/f/delivery/"+job.JobID+"/status", nil, nil, "")
+		if err != nil {
+			return "", err
+		}
+		var sv struct {
+			Status int    `json:"status"`
+			Text   string `json:"statusText"`
+		}
+		_ = json.Unmarshal(st, &sv)
+		if sv.Status == 6 || strings.EqualFold(sv.Text, "success") {
+			break
+		}
+		if t := strings.ToLower(sv.Text); strings.Contains(t, "fail") || strings.Contains(t, "error") {
+			detail := ""
+			if jb, _, e := s.do(ctx, "GET", "/f/delivery/"+job.JobID, nil, nil, ""); e == nil {
+				var d struct {
+					Msg    json.RawMessage `json:"courierJobStatusMsg"`
+					Reason json.RawMessage `json:"reasonCode"`
+					Items  []struct {
+						Text json.RawMessage `json:"itemStatusText"`
+					} `json:"courierItem"`
+				}
+				_ = json.Unmarshal(jb, &d)
+				detail = fmt.Sprintf(" (msg=%s reason=%s", d.Msg, d.Reason)
+				if len(d.Items) > 0 {
+					detail += fmt.Sprintf(" item=%s", d.Items[0].Text)
+				}
+				detail += ")"
+			}
+			return "", fmt.Errorf("Lexis+ delivery job %s failed: %s%s", job.JobID, sv.Text, detail)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(1200 * time.Millisecond):
+		}
+	}
+	jb, _, err := s.do(ctx, "GET", "/f/delivery/"+job.JobID, nil, nil, "")
 	if err != nil {
 		return "", err
 	}
